@@ -3,11 +3,29 @@ services:
     name: opspilot-v1-2
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    region: virginia
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /healthz
+    autoDeploy: true
     envVars:
+      - key: OPSPILOT_ENV
+        value: production
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: OPSPILOT_TOKEN_TTL
+        value: "3600"
+      - key: OPSPILOT_AUDIT_ANCHOR_ID
+        value: opspilot-main-v1
+      - key: DEEPSEEK_MODEL
+        value: deepseek-chat
       - key: OPSPILOT_JWT_SECRET
         sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: AUDIT_ANCHOR_DATABASE_URL
+        sync: false
       - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: OPSPILOT_CORS_ORIGINS
         sync: false

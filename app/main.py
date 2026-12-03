@@ -6,7 +6,6 @@ import hmac
 import json
 import os
 import re
-import re
 import secrets
 import sqlite3
 import time
@@ -15,11 +14,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from app.llm import classify_request, LLMError
-from app.db import connect as database_connect
+from app.db import (
+    connect as database_connect,
+    database_identity,
+    hybrid_dict_row,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("OPSPILOT_DB", str(APP_DIR.parent / "opspilot.db")))
@@ -31,6 +35,8 @@ AUDIT_ANCHOR_DIR = Path(
     )
 )
 AUDIT_ANCHOR_PATH = AUDIT_ANCHOR_DIR / "audit_anchor.json"
+AUDIT_ANCHOR_DATABASE_URL = os.getenv("AUDIT_ANCHOR_DATABASE_URL", "")
+AUDIT_ANCHOR_ID = os.getenv("OPSPILOT_AUDIT_ANCHOR_ID", "opspilot-main-v1")
 AUDIT_ANCHOR_VERSION = 1
 AUDIT_ANCHOR_ALGORITHM = "sha256"
 JWT_SECRET = os.getenv("OPSPILOT_JWT_SECRET", "")
@@ -64,8 +70,8 @@ app = FastAPI(title="OpsPilot Secure Execution Engine", version="1.2.0", descrip
 origins = [x.strip() for x in os.getenv("OPSPILOT_CORS_ORIGINS", "http://127.0.0.1:5500,http://localhost:5500").split(",") if x.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False, allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
 
-def initialize_audit_anchor(c: sqlite3.Connection) -> dict[str, Any]:
-    """Create the initial external audit anchor only when explicitly absent."""
+def _initialize_file_audit_anchor(c: Any) -> dict[str, Any]:
+    """Create the initial local-file anchor only when explicitly absent."""
     if AUDIT_ANCHOR_PATH.exists():
         raise RuntimeError(
             "Audit anchor already exists; refusing to overwrite it"
@@ -126,8 +132,8 @@ def initialize_audit_anchor(c: sqlite3.Connection) -> dict[str, Any]:
         raise
 
     return anchor
-def verify_audit_anchor(c: sqlite3.Connection) -> dict[str, Any]:
-    """Verify the database audit chain against the external anchor."""
+def _verify_file_audit_anchor(c: Any) -> dict[str, Any]:
+    """Verify the database audit chain against the local-file anchor."""
     def failed(message: str, checked: int = 0) -> dict[str, Any]:
         return {
             "valid": False,
@@ -222,6 +228,335 @@ def verify_audit_anchor(c: sqlite3.Connection) -> dict[str, Any]:
         "anchor_chain_index": anchor_index,
         "error": None,
     }
+
+
+def _anchor_failure(message: str, checked: int = 0) -> dict[str, Any]:
+    return {
+        "valid": False,
+        "checked": checked,
+        "anchor_chain_index": None,
+        "error": message,
+    }
+
+
+def _anchor_connect(readonly: bool = True):
+    """Open the independent anchor database.
+
+    Normal startup only ever receives a read-only connection.  The one-time
+    initializer explicitly asks for a writable connection.
+    """
+
+    import psycopg
+
+    if not AUDIT_ANCHOR_DATABASE_URL:
+        raise RuntimeError("AUDIT_ANCHOR_DATABASE_URL is not configured")
+
+    options = "-c default_transaction_read_only=on" if readonly else ""
+    kwargs: dict[str, Any] = {
+        "autocommit": True,
+        "row_factory": hybrid_dict_row,
+        "connect_timeout": 10,
+        "application_name": "opspilot-audit-anchor-v1.2",
+    }
+    if options:
+        kwargs["options"] = options
+    return psycopg.connect(AUDIT_ANCHOR_DATABASE_URL, **kwargs)
+
+
+def _main_database_url(c: Any) -> str:
+    return str(getattr(c, "_url", "") or os.getenv("DATABASE_URL") or "")
+
+
+def _validate_anchor_fields(anchor: Any) -> str | None:
+    required_fields = {
+        "anchor_id",
+        "version",
+        "algorithm",
+        "chain_index",
+        "event_hash",
+        "anchored_at",
+        "main_database_identity",
+    }
+
+    if not isinstance(anchor, dict) or set(anchor.keys()) != required_fields:
+        return "Audit anchor has an invalid structure"
+
+    if type(anchor["version"]) is not int or anchor["version"] != AUDIT_ANCHOR_VERSION:
+        return "Unsupported audit anchor version"
+
+    if anchor["algorithm"] != AUDIT_ANCHOR_ALGORITHM:
+        return "Unsupported audit anchor algorithm"
+
+    if type(anchor["chain_index"]) is not int or anchor["chain_index"] < 0:
+        return "Invalid anchor chain_index"
+
+    event_hash = anchor["event_hash"]
+    if not isinstance(event_hash, str) or re.fullmatch(r"[0-9a-f]{64}", event_hash) is None:
+        return "Invalid anchor event_hash"
+
+    identity = anchor["main_database_identity"]
+    if not isinstance(identity, str) or re.fullmatch(r"[0-9a-f]{64}", identity) is None:
+        return "Invalid anchor database identity"
+
+    anchored_at = anchor["anchored_at"]
+    if not isinstance(anchored_at, str):
+        return "Invalid anchor timestamp"
+
+    try:
+        parsed_time = datetime.fromisoformat(anchored_at)
+        if parsed_time.tzinfo is None:
+            return "Invalid anchor timestamp"
+    except ValueError:
+        return "Invalid anchor timestamp"
+
+    return None
+
+
+def verify_audit_anchor_database(c: Any) -> dict[str, Any]:
+    """Verify the business audit chain against a separate anchor database."""
+
+    if not AUDIT_ANCHOR_DATABASE_URL:
+        return _anchor_failure("AUDIT_ANCHOR_DATABASE_URL is not configured")
+
+    main_url = _main_database_url(c)
+    if not main_url:
+        return _anchor_failure("Business database URL is not configured")
+
+    # The anchor must not be the business database wearing a second URL.
+    if database_identity(main_url) == database_identity(AUDIT_ANCHOR_DATABASE_URL):
+        return _anchor_failure(
+            "AUDIT_ANCHOR_DATABASE_URL must point to a different database"
+        )
+
+    try:
+        chain_result = verify_audit_chain(c)
+    except Exception as exc:
+        return _anchor_failure(
+            f"Business audit chain unavailable: {type(exc).__name__}"
+        )
+
+    if not chain_result["valid"]:
+        return _anchor_failure(
+            f"Database audit chain invalid: {chain_result['error']}",
+            chain_result["checked"],
+        )
+
+    anchor = None
+    try:
+        with _anchor_connect(readonly=True) as anchor_conn:
+            with anchor_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT anchor_id, version, algorithm, chain_index,
+                           event_hash, anchored_at, main_database_identity
+                    FROM audit_anchors
+                    WHERE anchor_id = %s
+                    """,
+                    (AUDIT_ANCHOR_ID,),
+                )
+                anchor = cur.fetchone()
+    except Exception as exc:
+        return _anchor_failure(
+            f"Audit anchor database unavailable: {type(exc).__name__}",
+            chain_result["checked"],
+        )
+
+    if anchor is None:
+        return _anchor_failure(
+            "Independent audit anchor is missing",
+            chain_result["checked"],
+        )
+
+    structure_error = _validate_anchor_fields(anchor)
+    if structure_error:
+        return _anchor_failure(structure_error, chain_result["checked"])
+
+    if anchor["main_database_identity"] != database_identity(main_url):
+        return _anchor_failure(
+            "Audit anchor belongs to a different business database",
+            chain_result["checked"],
+        )
+
+    anchor_index = anchor["chain_index"]
+
+    if anchor_index == 0:
+        if not hmac.compare_digest(anchor["event_hash"], "0" * 64):
+            return _anchor_failure(
+                "Empty-chain anchor hash mismatch",
+                chain_result["checked"],
+            )
+    else:
+        row = c.execute(
+            "SELECT event_hash FROM audit_events WHERE chain_index = ?",
+            (anchor_index,),
+        ).fetchone()
+        if row is None:
+            return _anchor_failure(
+                "Database audit chain is behind the independent anchor",
+                chain_result["checked"],
+            )
+        if not isinstance(row["event_hash"], str) or not hmac.compare_digest(
+            row["event_hash"], anchor["event_hash"]
+        ):
+            return _anchor_failure(
+                "Independent audit anchor hash mismatch",
+                chain_result["checked"],
+            )
+
+    return {
+        "valid": True,
+        "checked": chain_result["checked"],
+        "anchor_chain_index": anchor_index,
+        "error": None,
+    }
+
+
+def initialize_audit_anchor_database(
+    c: Any,
+    confirm: str,
+) -> dict[str, Any]:
+    """Controlled one-time creation of the independent audit anchor."""
+
+    if confirm != "INITIALIZE-AUDIT-ANCHOR":
+        raise RuntimeError(
+            "Refusing to initialize anchor without the explicit confirmation token"
+        )
+
+    if not AUDIT_ANCHOR_DATABASE_URL:
+        raise RuntimeError("AUDIT_ANCHOR_DATABASE_URL is not configured")
+
+    main_url = _main_database_url(c)
+    if not main_url:
+        raise RuntimeError("Business database URL is not configured")
+
+    if database_identity(main_url) == database_identity(AUDIT_ANCHOR_DATABASE_URL):
+        raise RuntimeError(
+            "Audit anchor database must be a different database from the business database"
+        )
+
+    chain_result = verify_audit_chain(c)
+    if not chain_result["valid"]:
+        raise RuntimeError(
+            f"Cannot initialize anchor: audit chain invalid: {chain_result['error']}"
+        )
+
+    last = c.execute(
+        """
+        SELECT chain_index, event_hash
+        FROM audit_events
+        ORDER BY chain_index DESC
+        LIMIT 1
+        """
+    ).fetchone()
+
+    if last is None:
+        chain_index = 0
+        event_hash = "0" * 64
+    else:
+        chain_index = int(last["chain_index"])
+        event_hash = str(last["event_hash"])
+
+    anchor = {
+        "anchor_id": AUDIT_ANCHOR_ID,
+        "version": AUDIT_ANCHOR_VERSION,
+        "algorithm": AUDIT_ANCHOR_ALGORITHM,
+        "chain_index": chain_index,
+        "event_hash": event_hash,
+        "anchored_at": utcnow(),
+        "main_database_identity": database_identity(main_url),
+    }
+
+    anchor_conn = None
+    try:
+        anchor_conn = _anchor_connect(readonly=False)
+        with anchor_conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_anchors(
+                    anchor_id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    algorithm TEXT NOT NULL,
+                    chain_index BIGINT NOT NULL,
+                    event_hash TEXT NOT NULL,
+                    anchored_at TEXT NOT NULL,
+                    main_database_identity TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE OR REPLACE FUNCTION opspilot_audit_anchor_immutable()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    RAISE EXCEPTION 'Audit anchors are immutable';
+                END;
+                $$
+                """
+            )
+            cur.execute("DROP TRIGGER IF EXISTS audit_anchors_no_mutation ON audit_anchors")
+            cur.execute(
+                """
+                CREATE TRIGGER audit_anchors_no_mutation
+                BEFORE UPDATE OR DELETE ON audit_anchors
+                FOR EACH ROW EXECUTE FUNCTION opspilot_audit_anchor_immutable()
+                """
+            )
+
+        with anchor_conn.transaction():
+            with anchor_conn.cursor() as cur:
+                cur.execute("LOCK TABLE audit_anchors IN EXCLUSIVE MODE")
+                cur.execute("SELECT anchor_id FROM audit_anchors ORDER BY anchor_id")
+                existing = cur.fetchall()
+                if existing:
+                    raise RuntimeError(
+                        "Audit anchor database already contains an anchor; refusing to overwrite it"
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO audit_anchors(
+                        anchor_id, version, algorithm, chain_index,
+                        event_hash, anchored_at, main_database_identity
+                    )
+                    VALUES(%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    (
+                        anchor["anchor_id"],
+                        anchor["version"],
+                        anchor["algorithm"],
+                        anchor["chain_index"],
+                        anchor["event_hash"],
+                        anchor["anchored_at"],
+                        anchor["main_database_identity"],
+                    ),
+                )
+    finally:
+        if anchor_conn is not None:
+            anchor_conn.close()
+
+    return anchor
+
+
+def initialize_audit_anchor(c: Any) -> dict[str, Any]:
+    """Development wrapper. Production must use app.anchor_cli init."""
+
+    if AUDIT_ANCHOR_DATABASE_URL:
+        raise RuntimeError(
+            "AUDIT_ANCHOR_DATABASE_URL is configured; use "
+            "'python -m app.anchor_cli init --confirm INITIALIZE-AUDIT-ANCHOR'"
+        )
+    return _initialize_file_audit_anchor(c)
+
+
+def verify_audit_anchor(c: Any) -> dict[str, Any]:
+    """Select the independent database anchor in production or when configured."""
+
+    if AUDIT_ANCHOR_DATABASE_URL or APP_ENV == "production":
+        return verify_audit_anchor_database(c)
+    return _verify_file_audit_anchor(c)
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -553,98 +888,48 @@ def verify_audit_chain(c: sqlite3.Connection) -> dict[str, Any]:
         "error": None,
     }
 
-def init_db() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with db_session() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, role TEXT NOT NULL, password_hash TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1);
-        CREATE TABLE IF NOT EXISTS servers(id TEXT PRIMARY KEY, name TEXT NOT NULL, ip TEXT UNIQUE NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, environment TEXT NOT NULL DEFAULT '演示环境');
-        CREATE TABLE IF NOT EXISTS command_state(code TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1);
-        CREATE TABLE IF NOT EXISTS executions(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, username TEXT NOT NULL, role TEXT NOT NULL, command_code TEXT NOT NULL, server_id TEXT NOT NULL, params_json TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER, confirmed_at TEXT, result_json TEXT, FOREIGN KEY(user_id) REFERENCES users(id), FOREIGN KEY(server_id) REFERENCES servers(id));
-        CREATE TABLE IF NOT EXISTS audit_events(id TEXT PRIMARY KEY, at TEXT NOT NULL, username TEXT NOT NULL, role TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, status TEXT NOT NULL, request_id TEXT, chain_index INTEGER, prev_hash TEXT, event_hash TEXT);
-       CREATE TABLE IF NOT EXISTS login_attempts(ip TEXT PRIMARY KEY, window_start INTEGER NOT NULL, failures INTEGER NOT NULL DEFAULT 0, blocked_until INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_events(at DESC);
-        CREATE INDEX IF NOT EXISTS idx_exec_user ON executions(user_id, created_at DESC);
-        """)
-        audit_columns = {
-            row["name"]
-            for row in c.execute("PRAGMA table_info(audit_events)").fetchall()
-        }
-
-        new_columns = {
-            "chain_index": "INTEGER",
-            "prev_hash": "TEXT",
-            "event_hash": "TEXT",
-        }
-
-        migration_needed = False
-
-        for column, column_type in new_columns.items():
-            if column not in audit_columns:
-                c.execute(
-                    f"ALTER TABLE audit_events ADD COLUMN {column} {column_type}"
-                )
-                migration_needed = True
-
-        audit_rows = c.execute(
+def _table_columns(c: Any, table: str) -> set[str]:
+    if getattr(c, "dialect", "sqlite") == "postgres":
+        rows = c.execute(
             """
-            SELECT rowid, id, at, username, role, action,
-                   detail, status, request_id,
-                   chain_index, prev_hash, event_hash
-            FROM audit_events
-            ORDER BY rowid ASC
-            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = ?
+            """,
+            (table,),
         ).fetchall()
+        return {row["column_name"] for row in rows}
+    return {row["name"] for row in c.execute(f"PRAGMA table_info({table})").fetchall()}
 
-        incomplete_audit = any(
-            row["chain_index"] is None
-            or row["prev_hash"] is None
-            or row["event_hash"] is None
-            for row in audit_rows
+
+def _create_audit_immutability(c: Any) -> None:
+    if getattr(c, "dialect", "sqlite") == "postgres":
+        c.execute(
+            """
+            CREATE OR REPLACE FUNCTION opspilot_audit_immutable()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'Audit records are immutable';
+            END;
+            $$
+            """
         )
+        c.execute("DROP TRIGGER IF EXISTS audit_events_no_update ON audit_events")
+        c.execute("DROP TRIGGER IF EXISTS audit_events_no_delete ON audit_events")
+        c.execute("DROP TRIGGER IF EXISTS audit_events_no_mutation ON audit_events")
+        c.execute(
+            """
+            CREATE TRIGGER audit_events_no_mutation
+            BEFORE UPDATE OR DELETE ON audit_events
+            FOR EACH ROW EXECUTE FUNCTION opspilot_audit_immutable()
+            """
+        )
+        return
 
-        if incomplete_audit and not migration_needed:
-            raise RuntimeError(
-                "审计哈希链存在未完成记录，拒绝自动重写历史审计数据"
-            )
-        if migration_needed:
-            previous_hash = "0" * 64
-
-            for index, row in enumerate(audit_rows, start=1):
-                event = {
-                    "chain_index": index,
-                    "id": row["id"],
-                    "at": row["at"],
-                    "username": row["username"],
-                    "role": row["role"],
-                    "action": row["action"],
-                    "detail": row["detail"],
-                    "status": row["status"],
-                    "request_id": row["request_id"],
-                    "prev_hash": previous_hash,
-                }
-
-                canonical = json.dumps(
-                    event,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-
-                event_hash = hashlib.sha256(canonical).hexdigest()
-
-                c.execute(
-                    """
-                    UPDATE audit_events
-                    SET chain_index=?, prev_hash=?, event_hash=?
-                    WHERE rowid=?
-                    """,
-                    (index, previous_hash, event_hash, row["rowid"]),
-                )
-
-                previous_hash = event_hash
-
-        c.executescript("""
+    c.executescript(
+        """
         CREATE TRIGGER IF NOT EXISTS audit_events_no_update
         BEFORE UPDATE ON audit_events
         BEGIN
@@ -656,10 +941,136 @@ def init_db() -> None:
         BEGIN
             SELECT RAISE(ABORT, 'Audit records are immutable');
         END;
-        """)
+        """
+    )
+
+
+def init_db() -> None:
+    database_url = os.getenv("DATABASE_URL") or os.getenv("OPSPILOT_DATABASE_URL")
+    if not database_url:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    with db_session() as c:
+        # Types are portable across SQLite and PostgreSQL.  The PostgreSQL
+        # branch only differs where SQLite has no equivalent (triggers).
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users(
+                id TEXT PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS servers(
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                ip TEXT UNIQUE NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                environment TEXT NOT NULL DEFAULT '未标注环境'
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS command_state(
+                code TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS executions(
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL,
+                command_code TEXT NOT NULL,
+                server_id TEXT NOT NULL,
+                params_json TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at INTEGER,
+                confirmed_at TEXT,
+                result_json TEXT,
+                FOREIGN KEY(user_id) REFERENCES users(id),
+                FOREIGN KEY(server_id) REFERENCES servers(id)
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_events(
+                id TEXT PRIMARY KEY,
+                at TEXT NOT NULL,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                status TEXT NOT NULL,
+                request_id TEXT,
+                chain_index BIGINT UNIQUE,
+                prev_hash TEXT,
+                event_hash TEXT
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS login_attempts(
+                ip TEXT PRIMARY KEY,
+                window_start INTEGER NOT NULL,
+                failures INTEGER NOT NULL DEFAULT 0,
+                blocked_until INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_events(at DESC)")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_exec_user ON executions(user_id, created_at DESC)"
+        )
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_chain ON audit_events(chain_index)"
+        )
+
+        audit_columns = _table_columns(c, "audit_events")
+        new_columns = {
+            "chain_index": "BIGINT",
+            "prev_hash": "TEXT",
+            "event_hash": "TEXT",
+        }
+
+        for column, column_type in new_columns.items():
+            if column not in audit_columns:
+                c.execute(
+                    f"ALTER TABLE audit_events ADD COLUMN {column} {column_type}"
+                )
+
+        incomplete = c.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM audit_events
+            WHERE chain_index IS NULL OR prev_hash IS NULL OR event_hash IS NULL
+            """
+        ).fetchone()["count"]
+
+        if int(incomplete) > 0:
+            # Never silently rewrite historical audit rows.  A legacy database
+            # must be migrated by an explicit, reviewed tool instead.
+            raise RuntimeError(
+                "审计哈希链存在未完成记录，拒绝在启动过程中自动重写历史审计数据"
+            )
+
+        _create_audit_immutability(c)
 
         if APP_ENV == "development":
-            if c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+            if c.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"] == 0:
                 for username, role, name in [
                     ("admin", "ADMIN", "系统管理员"),
                     ("engineer", "ENGINEER", "运维工程师"),
@@ -667,27 +1078,35 @@ def init_db() -> None:
                     ("leader", "LEADER", "领导用户"),
                 ]:
                     c.execute(
-                        "INSERT INTO users VALUES(?,?,?,?,?,1)",
-                        (str(uuid.uuid4()), username, name, role, password_hash("demo123"))
+                        """
+                        INSERT INTO users(id, username, display_name, role, password_hash, enabled)
+                        VALUES(?,?,?,?,?,1)
+                        """,
+                        (str(uuid.uuid4()), username, name, role, password_hash("demo123")),
                     )
 
-            if c.execute("SELECT COUNT(*) FROM servers").fetchone()[0] == 0:
+            if c.execute("SELECT COUNT(*) AS count FROM servers").fetchone()["count"] == 0:
                 for name, ip, env in [
                     ("生产应用节点01", "192.168.1.10", "生产环境"),
                     ("生产数据库节点01", "192.168.1.20", "生产环境"),
                     ("测试服务节点01", "10.0.2.15", "测试环境"),
                 ]:
                     c.execute(
-                        "INSERT INTO servers VALUES(?,?,?,1,?)",
-                        (str(uuid.uuid4()), name, ip, env)
+                        """
+                        INSERT INTO servers(id, name, ip, enabled, environment)
+                        VALUES(?,?,?,1,?)
+                        """,
+                        (str(uuid.uuid4()), name, ip, env),
                     )
 
         default_enabled = 1 if APP_ENV == "development" else 0
-
         for code in COMMANDS:
             c.execute(
-                "INSERT OR IGNORE INTO command_state(code,enabled) VALUES(?,?)",
-                (code, default_enabled)
+                """
+                INSERT INTO command_state(code, enabled) VALUES(?,?)
+                ON CONFLICT(code) DO NOTHING
+                """,
+                (code, default_enabled),
             )
 
 def validate_production_database() -> None:
@@ -839,6 +1258,35 @@ def run_fixed_handler(code: str, server: sqlite3.Row, params: dict[str, str]) ->
 @app.get("/healthz", tags=["System"])
 def healthz() -> dict[str, str]:
     return {"status": "ok", "service": "opspilot-secure-engine", "version": "1.2.0"}
+
+
+@app.get("/api/runtime-config", tags=["System"])
+def runtime_config() -> dict[str, Any]:
+    """Non-secret runtime flags consumed by the static frontend."""
+
+    return {
+        "service": "opspilot-secure-engine",
+        "version": "1.2.0",
+        "environment": APP_ENV,
+        "demo_mode": APP_ENV == "development",
+    }
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    return Response(status_code=204)
+
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    index_path = APP_DIR / "static" / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(503, "前端页面未安装")
+    return FileResponse(
+        index_path,
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 

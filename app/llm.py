@@ -1,32 +1,55 @@
+from __future__ import annotations
 
 import json
 import os
+
 from openai import OpenAI
 
 
-MODEL_NAME = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
+MODEL_NAME = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 
 
 class LLMError(Exception):
     """Model service error."""
 
 
-def get_client():
-    api_key = os.getenv("DEEPSEEK_API_KEY")
+def get_client() -> OpenAI:
+    api_key = (os.getenv("DEEPSEEK_API_KEY") or "").strip()
 
     if not api_key:
         raise LLMError("DEEPSEEK_API_KEY is not configured")
 
     return OpenAI(
         api_key=api_key,
-        base_url="https://api.deepseek.com",
+        base_url=BASE_URL,
         timeout=30.0,
         max_retries=1,
     )
 
 
+def _chat(messages: list[dict[str, str]], *, json_mode: bool = False) -> str:
+    client = get_client()
+    kwargs: dict = {
+        "model": MODEL_NAME,
+        "messages": messages,
+        "temperature": 0.1,
+    }
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+
+    response = client.chat.completions.create(**kwargs)
+    if not response.choices:
+        raise LLMError("DeepSeek returned no choices")
+
+    content = response.choices[0].message.content
+    if not isinstance(content, str) or not content.strip():
+        raise LLMError("DeepSeek returned an empty response")
+    return content.strip()
+
+
 def ask_model(user_input: str) -> str:
-    """Send a text request to the DeepSeek Responses API."""
+    """Send a text request to the DeepSeek chat completions API."""
 
     if not isinstance(user_input, str) or not user_input.strip():
         raise ValueError("user_input cannot be empty")
@@ -35,23 +58,24 @@ def ask_model(user_input: str) -> str:
         raise ValueError("user_input is too long")
 
     try:
-        client = get_client()
-
-        response = client.responses.create(
-            model=MODEL_NAME,
-            instructions=(
-                "You are OpsPilot, an AI operations assistant. "
-                "Understand the user's operational request and explain it clearly. "
-                "Never claim that a server operation has been executed. "
-                "Never generate executable shell commands. "
-                "Actual operations must be handled by the separate "
-                "OpsPilot security execution engine."
-            ),
-            input=user_input.strip(),
+        return _chat(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are OpsPilot, an AI operations assistant. "
+                        "Understand the user's operational request and explain it clearly. "
+                        "Never claim that a server operation has been executed. "
+                        "Never generate executable shell commands. "
+                        "Actual operations must be handled by the separate "
+                        "OpsPilot security execution engine."
+                    ),
+                },
+                {"role": "user", "content": user_input.strip()},
+            ]
         )
-
-        return response.output_text
-
+    except LLMError:
+        raise
     except Exception as exc:
         raise LLMError(
             f"DeepSeek request failed: {type(exc).__name__}"
@@ -63,8 +87,10 @@ def classify_request(
     servers: list[dict],
     commands: list[dict],
 ) -> dict:
-    """Classify an operational request. The result is untrusted and must be
-    validated again by the backend before any execution preparation.
+    """Classify an operational request.
+
+    The result is untrusted and must be validated again by the backend before
+    any execution preparation.
     """
 
     if not isinstance(user_input, str) or not user_input.strip():
@@ -101,18 +127,21 @@ def classify_request(
     )
 
     try:
-        client = get_client()
-        response = client.responses.create(
-            model=MODEL_NAME,
-            instructions=instructions,
-            input=json.dumps(context, ensure_ascii=False),
+        raw = _chat(
+            [
+                {"role": "system", "content": instructions},
+                {
+                    "role": "user",
+                    "content": json.dumps(context, ensure_ascii=False),
+                },
+            ],
+            json_mode=True,
         )
 
-        raw = response.output_text
-        if not isinstance(raw, str) or not raw.strip():
-            raise LLMError("DeepSeek returned an empty response")
-
-        result = json.loads(raw)
+        try:
+            result = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise LLMError("DeepSeek returned invalid JSON") from exc
 
         if not isinstance(result, dict):
             raise LLMError("Invalid model response structure")

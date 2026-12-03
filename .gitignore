@@ -9,12 +9,23 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
 
 # Historical source backups
 app/*.backup*
 app/*.bak
 app/*.bak_*
 app/*.before_*.bak
+app/*.pre_render_backup.py
 
 # PostgreSQL migration backups
 app/backup_before_postgres_schema/
+.neon
+neon.ts
+package.json
+package-lock.json
+node_modules/
+opspilot_v1_2_upload.zip
