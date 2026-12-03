@@ -1,0 +1,20 @@
+# OpsPilot secrets and local runtime data
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Historical source backups
+app/*.backup*
+app/*.bak
+app/*.bak_*
+app/*.before_*.bak
+
+# PostgreSQL migration backups
+app/backup_before_postgres_schema/

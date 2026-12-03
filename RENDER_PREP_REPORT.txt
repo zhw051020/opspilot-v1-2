@@ -1,0 +1,8 @@
+OpsPilot V1.2 Render preparation report
+Project: D:\opspilot_v1_2_backend\opspilot_v1_2_backend
+Frontend HTML found: C:\Users\zhw\Downloads\OpsPilot_V1_2.html
+Frontend serving code detected in app/main.py: No
+Database references detected in app/main.py: Yes
+Generated: render.yaml
+No application source code or database was modified.
+IMPORTANT: Render Free has ephemeral filesystem; SQLite persistence is not guaranteed.
